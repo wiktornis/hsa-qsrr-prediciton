@@ -1,0 +1,15 @@
+{
+  "method": "dual criterion after Chung et al., J Cheminform 18:85 (2026)",
+  "k_neighbours": 5,
+  "similarity": "mean Tanimoto to the k nearest training compounds, ECFP4",
+  "similarity_percentile": 5,
+  "similarity_threshold": 0.22616297006607056,
+  "distance": "Mahalanobis in standardised RDKit descriptor space",
+  "distance_percentile": 95,
+  "distance_threshold": 17.889780654863024,
+  "n_descriptors_used": 209,
+  "shrinkage": 0.034251949204556605,
+  "n_train": 1496,
+  "training_inside_fraction": 0.9117647058823529,
+  "rule": "outside when similarity < threshold OR distance > threshold"
+}

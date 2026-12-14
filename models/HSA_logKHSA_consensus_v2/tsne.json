@@ -1,0 +1,11 @@
+{
+  "method": "t-SNE",
+  "metric": "Tanimoto (1 - Tc) on ECFP4",
+  "perplexity": 30,
+  "iterations": 1000,
+  "seed": 42,
+  "n_points": 1496,
+  "k_neighbours": 5,
+  "kl_divergence": 1.0139193534851074,
+  "placement": "a query compound is placed at the similarity-weighted mean of its 5 nearest training neighbours; this is an interpolation, not a t-SNE coordinate of its own"
+}

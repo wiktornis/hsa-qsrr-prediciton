@@ -1,0 +1,86 @@
+{
+  "endpoint": "logKHSA",
+  "unit": "log units",
+  "prediction_column": "logKHSA_predicted",
+  "consensus": {
+    "tag": "ConsensusMembersLearned_best1perblock_B+C+D+E+F+GIN",
+    "variant": "learned",
+    "n_members": 6
+  },
+  "n_train": 1496,
+  "n_test": 167,
+  "n_external": 163,
+  "n_external_groups": 1,
+  "y_min": -1.263529579,
+  "y_max": 2.27,
+  "y_mean": 0.7073662167612369,
+  "y_sd": 0.8608057184680245,
+  "reference_rmse": 0.3923,
+  "applicability_domain": {
+    "k_neighbours": 5,
+    "similarity_threshold": 0.22616297006607056,
+    "distance_threshold": 17.889780654863024,
+    "rule": "outside when similarity < threshold OR distance > threshold"
+  },
+  "metrics": {
+    "Nested 5x5 CV (learned)": {
+      "n": 1496,
+      "R2": 0.7923,
+      "RMSE": 0.3923,
+      "MAE": 0.2879,
+      "bias": 0.0057
+    },
+    "Nested 5x5 CV (equal)": {
+      "n": 1496,
+      "R2": 0.7771,
+      "RMSE": 0.4064,
+      "MAE": 0.303,
+      "bias": 0.0035
+    },
+    "Test (learned)": {
+      "n": 167,
+      "R2": 0.8057,
+      "RMSE": 0.2825,
+      "MAE": 0.1974,
+      "bias": -0.0601
+    },
+    "Test (equal)": {
+      "n": 167,
+      "R2": 0.7929,
+      "RMSE": 0.2916,
+      "MAE": 0.2046,
+      "bias": -0.0684
+    },
+    "External time_splitting (learned)": {
+      "n": 163,
+      "R2": 0.7505,
+      "RMSE": 0.2761,
+      "MAE": 0.1999,
+      "bias": -0.0557
+    },
+    "External time_splitting (equal)": {
+      "n": 163,
+      "R2": 0.7468,
+      "RMSE": 0.2782,
+      "MAE": 0.2031,
+      "bias": -0.0378
+    }
+  },
+  "protocol": "nested 5x5 cross-validation with GroupKFold on Bemis-Murcko scaffolds (stereochemistry ignored), no validation subset",
+  "source_file": "hsa_Bemis_Murcko_HSA_QSRR_data_split.xlsx",
+  "trained": "2026-12-14 11:38 UTC",
+  "versions": {
+    "python": "3.13.7",
+    "numpy": "2.3.3",
+    "pandas": "2.3.3",
+    "scipy": "1.16.2",
+    "scikit_learn": "1.7.2",
+    "rdkit": "2025.03.6",
+    "joblib": "1.5.2",
+    "catboost": "1.2.10",
+    "lightgbm": "4.7.0",
+    "torch": "2.11.0+cu128",
+    "torch_geometric": "2.6.1",
+    "mordredcommunity": "2.0.6"
+  }
+}

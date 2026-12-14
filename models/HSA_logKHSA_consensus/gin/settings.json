@@ -1,0 +1,13 @@
+{
+  "num_layers": 3,
+  "encoding": "embedding",
+  "atom_emb": 64,
+  "bond_emb": 8,
+  "dropout": 0.2,
+  "node_dim": 4,
+  "edge_dim": 2,
+  "batch_size": 200,
+  "desalt": true,
+  "n_models": 5,
+  "n_parameters": 39616
+}

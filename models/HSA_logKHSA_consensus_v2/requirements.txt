@@ -1,0 +1,13 @@
+# Wersje bibliotek, na ktorych zbudowano ten bundle. Predykcja jest
+# odtwarzalna tylko wzgledem nich.
+numpy==2.3.3
+pandas==2.3.3
+scipy==1.16.2
+scikit-learn==1.7.2
+rdkit==2025.3.6
+joblib==1.5.2
+catboost==1.2.10
+lightgbm==4.7.0
+torch==2.11.0+cu128
+torch-geometric==2.6.1
+mordredcommunity==2.0.6
