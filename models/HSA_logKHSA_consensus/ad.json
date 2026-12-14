@@ -1,8 +1,0 @@
-{
-  "metric": "max Tanimoto, ECFP4 binary r=2, 2048 bitow, do zbioru modelowania",
-  "threshold": 0.2265,
-  "percentile": 5,
-  "n_reference": 1496,
-  "median_test": 0.3387,
-  "median_external": 0.4079
-}
