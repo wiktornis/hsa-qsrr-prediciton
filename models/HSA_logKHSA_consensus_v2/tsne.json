@@ -1,11 +1,16 @@
 {
-  "method": "t-SNE",
+  "method": "t-SNE over the training set and the external validation set together",
   "metric": "Tanimoto (1 - Tc) on ECFP4",
   "perplexity": 30,
   "iterations": 1000,
   "seed": 42,
   "n_points": 1496,
   "k_neighbours": 5,
-  "kl_divergence": 1.0139193534851074,
-  "placement": "a query compound is placed at the similarity-weighted mean of its 5 nearest training neighbours; this is an interpolation, not a t-SNE coordinate of its own"
+  "kl_divergence": 0.983880341053009,
+  "placement": "every measured compound carries its own t-SNE coordinate; a user's query compound is placed at the similarity-weighted mean of its 5 nearest training neighbours, because t-SNE has no out-of-sample transform",
+  "n_extra_points": 163,
+  "n_compounds": 1659,
+  "extra_sets": [
+    "time-split series"
+  ]
 }

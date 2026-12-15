@@ -1,324 +1,351 @@
-"""Aplikacja predykcyjna logKHSA - learned consensus (best-1-per-block B-F + GIN).
-
-Uruchomienie lokalne:
-    streamlit run app.py
-
-Model nie jest tu trenowany. Wszystko jest wczytywane z katalogu bundla
-w models/, zbudowanego chunkiem 1 w notebooku.
-"""
-
 import io
 import os
-
-import numpy as np
 import pandas as pd
 import streamlit as st
 
-import hsa_predict as hp
+import hashlib
+from rdkit import Chem
 
-# --- konfiguracja -------------------------------------------------------------
-# Rejestr endpointow. Dolozenie drugiego modelu (np. CHI IAM) to jeden wpis
-# i katalog bundla w models/ - reszta aplikacji sie nie zmienia.
-ENDPOINTS = {
-    "logKHSA (wiazanie z albumina)": dict(
-        bundle="models/HSA_logKHSA_consensus",
-        unit="jednostki log",
-        show_percent_hsa=True,
-    ),
-    # "CHI IAM": dict(bundle="models/CHI_IAM_consensus", unit="min", show_percent_hsa=False),
+from iam_core import draw
+from iam_core import predict as ip
+from iam_core.units import percent_hsa
+
+from space_view import render as render_chemical_space
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+BUNDLE_DIR = os.path.join(APP_DIR, "models", "HSA_logKHSA_consensus_v2")
+#  Shown to the user instead of BUNDLE_DIR, so no local path from the machine the
+#  app happens to run on ever appears on screen or in the deployment log.
+BUNDLE_DISPLAY = os.path.relpath(BUNDLE_DIR, APP_DIR)
+
+
+def tidy_path(text):
+    """Strips the install directory out of a message."""
+    return str(text).replace(APP_DIR + os.sep, "").replace(APP_DIR, ".")
+
+EDITOR_WIDTH = 1200
+EDITOR_HEIGHT = 800
+
+SPREAD_COLUMN = "member_SD"
+
+#  Percent bound is the same number in a scale clinicians read without effort.
+#  It is a unit conversion of the prediction, not a second model, so it is
+#  shown next to it rather than on its own.
+SHOW_PERCENT_HSA = True
+
+#  Mahalanobis distance stays out of the results table: the similarity
+#  percentile is what a reader acts on, and two domain numbers side by side
+#  invite reading them as a verdict. It is still in the downloaded file, in
+#  AD_note, and in the chemical-space section. Set True to put it back.
+SHOW_MAHALANOBIS = False
+FLAG_LABEL = {
+    "measured": "already measured",
+    "predicted": "predicted",
+    "invalid": "unparseable",
 }
 
-# Przeliczenie logKHSA -> %HSA. Dopasowanie kwadratowe na 1966 parach z danych
-# GUMed: logKHSA = -0.09149*t^2 + 1.01281*t + 0.03496, gdzie t = log10(%HSA/(100-%HSA)),
-# RMSE 0.043 jednostki log. Odwrotna sigmoida (%HSA = 100*10^logK/(1+10^logK))
-# NIE odtwarza tych danych, dlatego odwracamy wlasnie to dopasowanie.
-LOGIT_FIT = (-0.09149, 1.01281, 0.03496)
-PERCENT_CAP = 99.5      # powyzej logit eksploduje, nie podajemy wiekszych wartosci
-
-ERROR_BAND = 0.28       # RMSE na zbiorze test, do pokazania jako typowy blad
-
-st.set_page_config(page_title="logKHSA - consensus QSRR", page_icon="🧪", layout="wide")
+st.set_page_config(page_title="logKHSA predictor", layout="wide")
 
 
-# --- pomocnicze ---------------------------------------------------------------
-@st.cache_resource(show_spinner="Wczytuje model...")
-def get_bundle(path):
-    return hp.load_bundle(path)
+@st.cache_resource(show_spinner="Loading the consensus model...")
+def load():
+    return ip.load_bundle(BUNDLE_DIR)
 
 
 @st.cache_data(show_spinner=False)
-def get_tsne(path):
-    csv = os.path.join(path, "tsne.csv")
-    return pd.read_csv(csv) if os.path.isfile(csv) else None
+def run(smiles_tuple):
+    return ip.predict(list(smiles_tuple), load())
 
 
-def logk_to_percent(logk):
-    """logKHSA -> %HSA przez odwrocenie dopasowania kwadratowego logitu."""
-    a, b, c = LOGIT_FIT
-    out = np.full(np.shape(logk), np.nan, dtype=float)
-    for i, v in np.ndenumerate(np.asarray(logk, dtype=float)):
-        if not np.isfinite(v):
-            continue
-        roots = [r.real for r in np.roots([a, b, c - v])
-                 if abs(r.imag) < 1e-9 and -3.0 < r.real < 5.0]
-        if not roots:
-            continue
-        t = min(roots)
-        out[i] = min(100.0 * 10 ** t / (1 + 10 ** t), PERCENT_CAP)
-    return out
+@st.cache_data(show_spinner=False)
+def structures(smiles_tuple):
+    return [draw.mol_png(s, scale=2) for s in smiles_tuple]
 
 
-def domain_badge(in_domain, tc):
-    if not np.isfinite(tc):
-        return "nie policzono"
-    return (f"w domenie (max Tc = {tc:.2f})" if in_domain
-            else f"POZA domena (max Tc = {tc:.2f})")
+def guess_column(columns, keys):
+    lower = {c.lower(): c for c in columns}
+    for key in keys:
+        if key in lower:
+            return lower[key]
+    for column in columns:
+        if any(key in column.lower() for key in keys):
+            return column
+    return None
 
 
-def to_excel(frame):
-    buffer = io.BytesIO()
-    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
-        frame.to_excel(writer, sheet_name="predykcje", index=False)
-    return buffer.getvalue()
+def set_input(names, smiles):
+    st.session_state["input"] = pd.DataFrame({"Name": list(names), "SMILES": list(smiles)})
 
 
-# --- wybor modelu i panel boczny ---------------------------------------------
-endpoint_name = st.sidebar.selectbox("Endpoint", list(ENDPOINTS))
-cfg = ENDPOINTS[endpoint_name]
-bundle = get_bundle(cfg["bundle"])
+try:
+    bundle = load()
+except Exception as exc:                                        # noqa: BLE001
+    st.error(f"Could not load the model bundle from `{BUNDLE_DISPLAY}`.\n\n"
+             f"{tidy_path(exc)}")
+    st.info("Export the bundle from the consensus script and copy it into "
+            "`models/HSA_logKHSA_consensus_v2`.")
+    st.stop()
+
 meta = bundle["meta"]
-
-variant_label = st.sidebar.radio(
-    "Wariant consensusu", ["learned (model glowny)", "equal (wagi rowne)"],
-    help="Learned to wagi uczone w walidacji krzyzowej, raportowane jako model finalny. "
-         "Equal to prosta srednia szesciu members, pokazywana dla porownania.")
-variant = "learned" if variant_label.startswith("learned") else "equal"
-
-st.sidebar.markdown("### Model")
-st.sidebar.markdown(
-    f"**{meta['endpoint']}** ({meta['unit']})  \n"
-    f"{meta['strategy']}  \n"
-    f"zbudowany {meta['created']}")
-
-weights = bundle["w_learned"] if variant == "learned" else bundle["w_equal"]
-st.sidebar.dataframe(
-    pd.DataFrame({"member": bundle["labels"], "waga": np.round(weights, 4)}),
-    hide_index=True, width="stretch")
-
-st.sidebar.markdown("### Walidacja")
-pub = meta["metrics_published"]
-st.sidebar.dataframe(pd.DataFrame([
-    dict(zbior="nested 5x5 CV", n=pub["nested_cv_learned"]["n"],
-         R2=pub["nested_cv_learned"]["R2"], RMSE=pub["nested_cv_learned"]["RMSE"]),
-    dict(zbior="test (hold-out)", n=pub["test_learned"]["n"],
-         R2=pub["test_learned"]["R2"], RMSE=pub["test_learned"]["RMSE"]),
-    dict(zbior="external (time split)", n=pub["external_learned"]["n"],
-         R2=pub["external_learned"]["R2"], RMSE=pub["external_learned"]["RMSE"]),
-]), hide_index=True, width="stretch")
-st.sidebar.caption(
-    f"Podzial: {meta['split']['scheme']}. "
-    f"Domena stosowalnosci: {meta['applicability_domain']['metric']}, "
-    f"prog {meta['applicability_domain']['threshold']}.")
+pred_col = meta["prediction_column"]
 
 
-# --- naglowek -----------------------------------------------------------------
-st.title("Predykcja logKHSA")
-st.markdown(
-    "Model konsensusowy przewidujacy **logKHSA** - logarytm stalej wiazania z albumina "
-    "ludzka, wyznaczanej chromatograficznie na kolumnie HSA. Consensus szesciu modeli "
-    "zbudowanych na roznych reprezentacjach czasteczki: deskryptory 2D RDKit i Mordreda, "
-    "trzy rodziny fingerprintow oraz grafowa siec neuronowa GIN.")
+st.title("logKHSA predictor")
+st.caption("Binding to human serum albumin, measured chromatographically on an "
+           "immobilised HSA column and predicted from structure by a weighted "
+           "consensus of gradient-boosting models and a graph neural network, "
+           "with an applicability-domain check on every compound.")
 
+#  One thing this app does: turn a structure into a number. The compounds
+#  that were measured are in the manuscript and its supplement, so the app
+#  does not double as a catalogue of them.
+tab_draw, tab_text, tab_file = st.tabs(
+    ["Draw a structure", "Type SMILES", "Upload a file"])
 
-tab_single, tab_batch, tab_space, tab_about = st.tabs(
-    ["Jeden zwiazek", "Lista zwiazkow", "Przestrzen chemiczna", "O modelu"])
-
-
-# --- jeden zwiazek ------------------------------------------------------------
-with tab_single:
-    col_in, col_out = st.columns([3, 2])
-    with col_in:
-        smiles = st.text_input("SMILES", value="CC(C)Cc1ccc(cc1)C(C)C(=O)O",
-                               help="Jedna struktura. Sole sa redukowane do formy "
-                                    "macierzystej tam, gdzie tak liczono cechy w treningu.")
-        run = st.button("Przewiduj", type="primary")
-
-    if run and smiles.strip():
-        with st.spinner("Licze deskryptory i predykcje..."):
-            res = hp.predict([smiles], bundle, variant=variant).iloc[0]
-
-        if not res["parsowanie_OK"]:
-            st.error("RDKit nie odczytal tego SMILES. Sprawdz zapis struktury.")
-        else:
-            with col_out:
-                st.metric(f"logKHSA ({variant})", f"{res['logKHSA_predicted']:.2f}",
-                          help=f"Typowy blad modelu na zbiorze testowym: "
-                               f"RMSE {ERROR_BAND:.2f} jednostki log.")
-                if cfg["show_percent_hsa"]:
-                    pct = float(logk_to_percent([res["logKHSA_predicted"]])[0])
-                    st.metric("odpowiada %HSA", f"{pct:.1f} %",
-                              help="Przeliczenie z dopasowania logKHSA do logitu %HSA "
-                                   "na danych GUMed. Ma wlasna niepewnosc, nie jest "
-                                   "to wartosc zmierzona.")
-
-            in_ad = bool(res["w_domenie"])
-            (st.success if in_ad else st.warning)(
-                "Domena stosowalnosci: " + domain_badge(in_ad, res["max_Tanimoto_do_treningu"]))
-            if not in_ad:
-                st.caption(
-                    "Zwiazek jest mniej podobny do zbioru treningowego niz 95% zwiazkow "
-                    "testowych. Predykcja jest nadal podawana, ale jej blad bywa wtedy "
-                    "wyraznie wiekszy.")
-
-            st.markdown(
-                f"Najbardziej podobny zwiazek treningowy: "
-                f"**{res['najblizszy_zwiazek_treningowy']}** "
-                f"(Tanimoto {res['max_Tanimoto_do_treningu']:.2f}, "
-                f"zmierzone logKHSA {res['logKHSA_najblizszego']:.2f})")
-
-            members = pd.DataFrame({
-                "member": bundle["labels"],
-                "predykcja": [float(res["pred_" + l]) for l in bundle["labels"]],
-                "waga": np.round(weights, 4)})
-            st.markdown(
-                f"#### Predykcje poszczegolnych members  \n"
-                f"Rozrzut miedzy nimi (member_SD) = **{res['member_SD']:.2f}**. "
-                f"To miara niezgody reprezentacji, nie przedzial ufnosci: na zbiorach "
-                f"hold-out koreluje z bledem slabo (Spearman 0,13), wiec o wiarygodnosci "
-                f"predykcji lepiej mowi podobienstwo Tanimoto powyzej.")
-            st.bar_chart(members.set_index("member")["predykcja"])
-            st.dataframe(members, hide_index=True, width="stretch")
-            if variant == "learned":
-                st.caption("Przy wagach uczonych D_ecfp4c i F_ap_tt maja wage 0, wiec nie "
-                           "wplywaja na predykcje - sa liczone tylko dla rozrzutu.")
-
-
-# --- lista zwiazkow -----------------------------------------------------------
-with tab_batch:
-    st.markdown("Wklej SMILES, po jednym w wierszu, albo wczytaj plik z kolumna SMILES.")
-    col_a, col_b = st.columns(2)
-    with col_a:
-        text = st.text_area("SMILES", height=200,
-                            placeholder="CC(=O)Oc1ccccc1C(=O)O\nCN1C(=O)N(C)c2ncn(C)c2C1=O")
-    with col_b:
-        upload = st.file_uploader("albo plik .csv / .xlsx", type=["csv", "xlsx"])
-        smiles_col = st.text_input("nazwa kolumny ze SMILES", value="SMILES")
-
-    queries, extra = [], None
-    if upload is not None:
-        frame = (pd.read_csv(upload) if upload.name.lower().endswith(".csv")
-                 else pd.read_excel(upload))
-        if smiles_col not in frame.columns:
-            st.error(f"Plik nie ma kolumny {smiles_col!r}. Kolumny: {list(frame.columns)}")
-        else:
-            queries = frame[smiles_col].astype(str).tolist()
-            extra = frame.drop(columns=[smiles_col])
-    elif text.strip():
-        queries = [line.strip() for line in text.splitlines() if line.strip()]
-
-    if queries and st.button("Przewiduj liste", type="primary"):
-        st.caption(f"{len(queries)} struktur, okolo 0,1 s na zwiazek.")
-        progress = st.progress(0.0)
-        parts, step = [], 50
-        for start in range(0, len(queries), step):
-            parts.append(hp.predict(queries[start:start + step], bundle, variant=variant))
-            progress.progress(min(1.0, (start + step) / len(queries)))
-        out = pd.concat(parts, ignore_index=True)
-        progress.empty()
-
-        if cfg["show_percent_hsa"]:
-            out.insert(2, "%HSA_przeliczone",
-                       np.round(logk_to_percent(out["logKHSA_predicted"].to_numpy()), 1))
-        if extra is not None and len(extra) == len(out):
-            out = pd.concat([extra.reset_index(drop=True), out], axis=1)
-
-        bad = int((~out["parsowanie_OK"]).sum())
-        if bad:
-            st.warning(f"{bad} struktur nie zostalo odczytanych przez RDKita - "
-                       f"maja puste predykcje.")
-        st.success(f"Gotowe. W domenie stosowalnosci: {int(out['w_domenie'].sum())} "
-                   f"z {len(out)}.")
-        st.dataframe(out, width="stretch")
-        st.download_button("Pobierz wyniki (.xlsx)", to_excel(out),
-                           file_name="predykcje_logKHSA.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument."
-                                "spreadsheetml.sheet")
-
-
-# --- przestrzen chemiczna -----------------------------------------------------
-with tab_space:
-    tsne = get_tsne(cfg["bundle"])
-    if tsne is None:
-        st.info("Ten bundle nie zawiera pliku tsne.csv, wiec mapa przestrzeni chemicznej "
-                "jest wylaczona.")
+with tab_draw:
+    try:
+        from streamlit_ketcher import st_ketcher
+    except ImportError:
+        st.info("Install `streamlit-ketcher` to enable the drawing editor "
+                "(`pip install streamlit-ketcher`). The other two tabs work without it.")
     else:
-        st.markdown(
-            "t-SNE na fingerprintach ECFP4, odleglosc Tanimoto - ten sam rzut, co na "
-            "rycinie w manuskrypcie. Nowej czasteczki nie da sie wrzucic na gotowy rzut "
-            "t-SNE, dlatego zaznaczamy pozycje jej **najbardziej podobnego** zwiazka "
-            "treningowego.")
-        probe = st.text_input("SMILES do zaznaczenia (opcjonalnie)", value="")
-        chart = tsne.copy()
-        chart["rola"] = chart.get("zbior", "zbior modelowania")
-        if probe.strip():
-            mols = [hp.parse_mol(probe)]
-            if mols[0] is None:
-                st.error("Nie udalo sie odczytac tego SMILES.")
-            else:
-                tc, nearest, nearest_obs = hp.max_tanimoto(mols, bundle)
-                hit = chart.index[chart.get("Name", pd.Series(dtype=str)) == nearest[0]]
-                st.markdown(f"Najblizszy zwiazek: **{nearest[0]}** "
-                            f"(Tanimoto {tc[0]:.2f}, logKHSA {nearest_obs[0]:.2f})")
-                if len(hit):
-                    chart.loc[hit, "rola"] = "najblizszy sasiad"
-        st.scatter_chart(chart, x="tSNE1", y="tSNE2", color="rola", height=600)
+        with st.container(width=EDITOR_WIDTH):
+            seed = st.text_input("Starting SMILES (optional)", "",
+                                 placeholder="CC(=O)Oc1ccccc1C(=O)O",
+                                 key="draw_seed",
+                                 help="Paste a structure to open it in the "
+                                      "editor and modify it, instead of "
+                                      "drawing it from scratch.")
+            seed = seed.strip()
+            start = ""
+            if seed:
+                seed_mol = Chem.MolFromSmiles(seed)
+                if seed_mol is None:
+                    st.warning("RDKit cannot parse that SMILES, so the editor "
+                               "stays empty. Correct it, or just draw.")
+                else:
+                    start = Chem.MolToSmiles(seed_mol)
 
+            #  The editor loads its molecule when the component mounts and
+            #  ignores later changes to that argument, so the seed goes into
+            #  the key: a different seed is a different component, which is
+            #  what makes the structure actually appear on the canvas.
+            editor_key = "ketcher_" + hashlib.md5(start.encode()).hexdigest()[:8]
+            drawn = st_ketcher(start, height=EDITOR_HEIGHT, key=editor_key)
+            st.caption("Draw the structure, then press **Apply** in the editor "
+                       "(bottom right) to send it here.")
+            if drawn:
+                st.code(drawn, language="text")
+                name = st.text_input("Compound name", "drawn structure",
+                                     key="draw_name")
+                if st.button("Predict", type="primary", key="btn_draw"):
+                    set_input([name or "drawn structure"], [drawn])
 
-# --- o modelu -----------------------------------------------------------------
-with tab_about:
-    st.markdown(f"""
-### Jak zbudowany jest model
+with tab_text:
+    st.caption("One compound per line. Optional name after a comma, semicolon or tab.")
+    text = st.text_area("SMILES", height=170, key="text_input",
+                        placeholder="CC(=O)Oc1ccccc1C(=O)O, aspirin\n"
+                                    "CN1C=NC2=C1C(=O)N(C)C(=O)N2C, caffeine")
+    if st.button("Predict", type="primary", key="btn_text"):
+        names, smiles = [], []
+        for i, line in enumerate(l.strip() for l in text.splitlines()):
+            if not line:
+                continue
+            parts = [p.strip() for p in line.replace("\t", ",").replace(";", ",").split(",")]
+            smiles.append(parts[0])
+            names.append(parts[1] if len(parts) > 1 and parts[1] else f"cmpd_{i + 1}")
+        if smiles:
+            set_input(names, smiles)
+        else:
+            st.warning("Enter at least one SMILES.")
 
-Consensus sklada sie z szesciu members, po jednym najlepszym modelu z kazdego bloku
-reprezentacji, plus grafowa siec GIN:
+with tab_file:
+    upload = st.file_uploader("Excel or CSV with a SMILES column",
+                              type=["xlsx", "xls", "csv"])
+    if upload is not None:
+        if upload.name.lower().endswith(".csv"):
+            data = pd.read_csv(upload)
+        else:
+            book = pd.ExcelFile(upload)
+            sheet = st.selectbox("Sheet", book.sheet_names)
+            data = book.parse(sheet)
+        data.columns = data.columns.astype(str).str.strip()
+        columns = list(data.columns)
 
-| member | reprezentacja | waga uczona |
-|---|---|---|
-| B_rdkit2d \\| CatBoost | 217 deskryptorow 2D RDKit | 0,330 |
-| C_mordred \\| LightGBM | 1166 deskryptorow 2D Mordreda | 0,143 |
-| D_ecfp4c \\| LightGBM | ECFP4, zliczenia, 2048 bitow | 0,000 |
-| E_fcfp4c \\| CatBoost | FCFP4, zliczenia, 2048 bitow | 0,095 |
-| F_ap_tt \\| CatBoost | atom pairs + torsions, 4096 | 0,000 |
-| G_gin \\| ensemble5 | graf czasteczki, 5 modeli GIN | 0,433 |
+        smiles_guess = guess_column(columns, ["smiles"])
+        name_guess = guess_column(columns, ["name", "symbol", "compound", "id"])
+        left, right = st.columns(2)
+        smiles_col = left.selectbox(
+            "SMILES column", columns,
+            index=columns.index(smiles_guess) if smiles_guess else 0)
+        name_options = ["(none — number them)"] + columns
+        name_col = right.selectbox(
+            "Name column", name_options,
+            index=name_options.index(name_guess) if name_guess else 0)
 
-Wagi wyznaczono metoda SLSQP z ograniczeniami: nieujemne i sumujace sie do jednosci,
-wylacznie na predykcjach out-of-fold ze zbioru modelowania. Zbior testowy i zewnetrzny
-nie bral udzialu ani w wyborze members, ani w uczeniu wag.
+        st.caption(f"{len(data)} rows in the file")
+        st.dataframe(data.head(10), width="stretch", hide_index=True)
 
-### Walidacja
+        if st.button("Predict", type="primary", key="btn_file"):
+            used = data[data[smiles_col].notna()
+                        & (data[smiles_col].astype(str).str.strip() != "")]
+            if len(used) < len(data):
+                st.info(f"Skipped {len(data) - len(used)} rows without a SMILES.")
+            names = (used[name_col].astype(str) if name_col != name_options[0]
+                     else pd.Series([f"cmpd_{i + 1}" for i in range(len(used))]))
+            set_input(names.to_numpy(), used[smiles_col].astype(str).str.strip().to_numpy())
 
-- **Wewnetrzna**: zagniezdzona walidacja krzyzowa 5x5 z GroupKFold po szkieletach
-  Bemis-Murcko (liczonych bez stereochemii), R2 {pub['nested_cv_learned']['R2']},
-  RMSE {pub['nested_cv_learned']['RMSE']}.
-- **Zbior testowy** ({pub['test_learned']['n']} zwiazkow): R2 {pub['test_learned']['R2']},
-  RMSE {pub['test_learned']['RMSE']}. Zaden szkielet z testu nie wystepuje w treningu.
-- **Walidacja zewnetrzna** ({pub['external_learned']['n']} zwiazkow, podzial czasowy):
-  R2 {pub['external_learned']['R2']}, RMSE {pub['external_learned']['RMSE']}.
+#  ---------------------------------------------------------------- results
+if "input" in st.session_state:
+    source = st.session_state["input"].reset_index(drop=True)
+    with st.spinner(f"Predicting {len(source)} compound(s)..."):
+        result = run(tuple(source["SMILES"]))
+    result.insert(0, "Name", source["Name"].to_numpy())
+    st.session_state["last_result"] = result
+    st.session_state["last_names"] = source["Name"].to_numpy()
 
-### Jak czytac wynik
+    invalid = result.loc[~result["valid_SMILES"], ["Name", "SMILES"]]
+    if len(invalid):
+        st.error(f"{len(invalid)} SMILES could not be parsed and were left unpredicted.")
+        st.dataframe(invalid, width="stretch", hide_index=True)
+    if result["counterions_removed"].any():
+        st.info(f"{int(result['counterions_removed'].sum())} compound(s) had "
+                f"counterions removed — the models were trained on parent structures.")
 
-Typowy blad predykcji to okolo {ERROR_BAND:.2f} jednostki log. Flaga domeny stosowalnosci
-opiera sie na maksymalnym podobienstwie Tanimoto do zbioru treningowego; prog
-{meta['applicability_domain']['threshold']} to piaty percentyl tego rozkladu dla zbioru
-testowego. Dla zwiazkow ponizej progu blad bywa wyraznie wiekszy, a model nie jest
-przewidziany do struktur odleglych od przestrzeni chemicznej treningu.
+    st.subheader("Predictions")
 
-`member_SD` to rozrzut predykcji szesciu members. Pokazuje, na ile zgadzaja sie rozne
-reprezentacje czasteczki, ale nie jest przedzialem ufnosci - na zbiorach hold-out
-koreluje z bledem slabo.
+    counts = result["AD_flag"].value_counts()
+    cols = st.columns(3)
+    for col, flag in zip(cols, ["measured", "predicted", "invalid"]):
+        col.metric(FLAG_LABEL[flag], int(counts.get(flag, 0)))
 
-### Wersje bibliotek, na ktorych zbudowano model
-""")
-    st.dataframe(pd.DataFrame(sorted(meta["versions"].items()),
-                              columns=["pakiet", "wersja"]),
-                 hide_index=True, width="stretch")
+    shown_columns = ["Name", "SMILES_std", pred_col, "AD_flag",
+                     "Tanimoto_5NN", "Tc_percentile"]
+    if SHOW_MAHALANOBIS:
+        shown_columns += ["mahalanobis", "mahalanobis_percentile"]
+    main = result[shown_columns].copy()
+    main["AD_flag"] = main["AD_flag"].map(FLAG_LABEL).fillna(main["AD_flag"])
+    main = main.rename(columns={
+        "SMILES_std": "SMILES", pred_col: "predicted", "AD_flag": "status",
+        "Tanimoto_5NN": "Tc (5NN)", "Tc_percentile": "Tc percentile",
+        "mahalanobis": "Mahalanobis",
+        "mahalanobis_percentile": "Mahalanobis percentile"})
+
+    spread = result[SPREAD_COLUMN].to_numpy(float)
+    main.insert(main.columns.get_loc("predicted") + 1, "predicted ±", [
+        "—" if pd.isna(value) else f"{value:.2f} ± {error:.2f}"
+        for value, error in zip(main["predicted"], spread)])
+    #  A compound already in the training set has a number that came off the
+    #  column. Showing it next to the prediction is the whole point of the
+    #  "already measured" status: the reader should not have to open the
+    #  export to find out what was actually measured.
+    if result["measured_in_training"].notna().any():
+        main.insert(main.columns.get_loc("predicted"), "measured",
+                    result["measured_in_training"].to_numpy())
+
+    if SHOW_PERCENT_HSA:
+        main.insert(main.columns.get_loc("predicted ±") + 1, "%HSA bound",
+                    pd.Series(percent_hsa(main["predicted"].to_numpy(float))
+                              ).round(1).to_numpy())
+
+    show_structures = st.toggle("Show 2D structures", value=len(main) <= 200)
+    pngs = structures(tuple(result["SMILES_std"].fillna("")))
+    view = main.round(2)
+    config = {}
+    if show_structures:
+        view.insert(1, "structure", [draw.png_data_uri(p) for p in pngs])
+        config["structure"] = st.column_config.ImageColumn("structure", width="medium")
+        st.dataframe(view, width="stretch", hide_index=True, row_height=90,
+                     column_config=config)
+    else:
+        st.dataframe(view, width="stretch", hide_index=True, column_config=config)
+
+    st.caption(
+        f"± is the standard deviation of the {len(bundle['members'])} consensus "
+        f"members for that compound: how far the individual models are from "
+        f"each other, which is not the same as how far the consensus is from "
+        f"the measured value. It is zero when the members agree exactly. For "
+        f"reference, the model's error on compounds it had not seen during "
+        f"training is {float(meta['reference_rmse']):.2f} {meta['unit']} (RMSE, "
+        f"nested cross-validation). The percentile says where the compound "
+        f"sits in the training distribution: a low similarity percentile "
+        f"means few close analogues were available."
+        + (f" **%HSA bound** is the same prediction expressed as percent "
+           f"bound to albumin, through the quadratic fit between logKHSA "
+           f"and the binding logit measured on this dataset (fit RMSE 0.04 "
+           f"{meta['unit']}). It is a change of scale, not a second model, "
+           f"and it is capped at 99.5%: above that, percent stops telling "
+           f"compounds apart." if SHOW_PERCENT_HSA else ""))
+
+    #  What the similarity column measures. Deliberately descriptive: it
+    #  says what the number is, not whether a given compound passes anything.
+    st.caption(
+        "**Tc (5NN)** is the mean Tanimoto similarity of the compound to its "
+        "five nearest training molecules, on the same ECFP4 bits the models "
+        "use. It runs from 0.00, nothing structurally in common with "
+        "anything in the training set, to 1.00, an identical fingerprint is "
+        "already there. Higher means the prediction rests on closer "
+        "analogues. The percentile states where the compound falls in the "
+        "training set's own distribution of that measure.\n\n"
+        + ("**Mahalanobis** is the distance from the centre of the training "
+           "set in standardised descriptor space: how far the compound's "
+           "overall profile of physicochemical descriptors sits from the "
+           "average one, counted in standard deviations and corrected for "
+           "the fact that descriptors are correlated with each other. "
+           "Higher means a more unusual combination of properties, however "
+           "familiar the structure itself may look. The two measure "
+           "different things: Tc asks whether the model has seen molecules "
+           "built like this one, Mahalanobis whether it has worked in this "
+           "region of property space at all.\n\n"
+           if SHOW_MAHALANOBIS else
+           "The distance of the compound from the centre of the training "
+           "set in descriptor space is the second half of the same check "
+           "and is in the downloaded file, under `mahalanobis`, with its "
+           "own percentile. It asks a different question: not whether the "
+           "model has seen molecules built like this one, but whether it "
+           "has worked in this region of property space at all.\n\n")
+        + "The pair of measures follows Chung et al., J Cheminform 2026, 18:85.")
+
+    with st.expander("Individual members"):
+        member_cols = [c for c in result.columns if c.startswith("pred_")]
+        st.dataframe(
+            result[["Name", pred_col] + member_cols + ["Tanimoto_5NN"]].round(3),
+            width="stretch", hide_index=True)
+        st.caption("Each member's own prediction for the compound, with the mean "
+                   "similarity to its five closest training compounds. How far "
+                   "the members sit from each other is what the plus-minus in "
+                   "the table above reports.")
+
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="xlsxwriter") as writer:
+        export = main.copy()
+        export.insert(1, "structure", "")
+        export.to_excel(writer, sheet_name="predictions", index=False)
+        sheet = writer.sheets["predictions"]
+        sheet.set_column(1, 1, 30)
+        sheet.freeze_panes(1, 2)
+        for i, png in enumerate(pngs):
+            sheet.set_row(i + 1, 125)
+            if png is not None:
+                sheet.insert_image(i + 1, 1, f"s{i}.png",
+                                   {"image_data": io.BytesIO(png), "x_scale": 0.7,
+                                    "y_scale": 0.7, "object_position": 1})
+        #  The neighbour column names training compounds, candidate series
+        #  included, so it stays out of the file the user walks away with.
+        full = result.drop(columns=[c for c in ("nearest_training_compounds",
+                                                "nearest_observed")
+                                    if c in result.columns])
+        full.to_excel(writer, sheet_name="full_output", index=False)
+        pd.DataFrame([dict(item=k, value=str(v)) for k, v in meta.items()
+                      if k != "metrics"]).to_excel(writer, sheet_name="model", index=False)
+    st.download_button("Download results (Excel)", buffer.getvalue(),
+                       file_name="logkhsa_predictions.xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+#  ---------------------------------------------------------------- chemical space
+st.divider()
+render_chemical_space(
+    bundle, BUNDLE_DIR,
+    result=st.session_state.get("last_result"),
+    names=st.session_state.get("last_names"))
+

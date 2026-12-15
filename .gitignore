@@ -1,4 +1,22 @@
+# Python cache
 __pycache__/
 *.pyc
+
+# macOS
 .DS_Store
+
+# Streamlit secrets (never commit)
+.streamlit/secrets.toml
+
+# Virtual environments
 .venv/
+venv/
+
+# Backups the export chunks leave next to the bundle
+models/**/*.before-*.npz
+models/**/*.before-*.json
+models/**/*.before-*.csv
+
+# Local copies of the bundle
+models/HSA_logKHSA_consensus/
+models/*.zip
