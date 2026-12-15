@@ -34,6 +34,9 @@ FRAME_COLOUR = "#c9c9c4"
 #  prediction, and neither of them identifies anything on its own.
 from iam_core.naming import ANONYMOUS_LABEL as CANDIDATE_LABEL
 
+NEIGHBOUR_ROW_HEIGHT = 90
+NEIGHBOUR_HEADER = 42
+
 MAP_MARGIN = 10               # px, same on all four sides
 MAP_PAD = 0.06                # share of the span left as air around the cloud
 
@@ -291,7 +294,9 @@ def render(bundle, bundle_dir, result=None, names=None):
                       for s in table["SMILES"]])
         st.dataframe(
             table.drop(columns=["query", "SMILES", "ref_row"]).round(3),
-            hide_index=True, width="stretch", row_height=90,
+            hide_index=True, width="stretch",
+            row_height=NEIGHBOUR_ROW_HEIGHT,
+            height=NEIGHBOUR_HEADER + NEIGHBOUR_ROW_HEIGHT * len(table),
             column_config={
                 "structure": st.column_config.ImageColumn("structure",
                                                           width="medium"),
